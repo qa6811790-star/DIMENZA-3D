@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="dimenza_deep_navy">#FF080B1C</color>
+    <color name="dimenza_electric_blue">#FF1677FF</color>
+    <color name="dimenza_neon_cyan">#FF42D9FF</color>
+    <color name="dimenza_violet">#FF774DFF</color>
+    <color name="dimenza_magenta">#FFE65BCE</color>
+    <color name="dimenza_icon_bg">#FF0E163A</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

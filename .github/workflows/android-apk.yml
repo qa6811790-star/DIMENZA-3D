@@ -1,0 +1,295 @@
+name: DIMENZA 3D Android APK Build & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+# Minimum permissions by default; only the release job requests contents: write.
+permissions:
+  contents: read
+
+concurrency:
+  group: dimenza-3d-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_NAME: DIMENZA 3D
+  COMPANY_NAME: NEXORA Labs
+  APPLICATION_ID: com.aistudio.polyforgescanner.xkrvmq
+  ANDROID_APP_MODULE: app
+  APK_OUTPUT_PATH: app/build/outputs/apk/debug/app-debug.apk
+  METADATA_OUTPUT_PATH: app/build/outputs/apk/debug/output-metadata.json
+  ARTIFACT_NAME: DIMENZA-3D-Android-APK
+  # Note: Signed production release builds require GitHub Secrets:
+  #   - KEYSTORE_BASE64  (base64-encoded upload keystore .jks)
+  #   - STORE_PASSWORD   (keystore password)
+  #   - KEY_PASSWORD     (key alias password)
+  # Without those secrets, this workflow builds a DEBUG APK only.
+
+jobs:
+  build:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      apk_filename: ${{ steps.package_info.outputs.apk_filename }}
+      version_name: ${{ steps.package_info.outputs.version_name }}
+      version_code: ${{ steps.package_info.outputs.version_code }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle with caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Ensure Android SDK Platform 37.0 and Build-Tools 37.0.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "${SDK_DIR}" ] || [ ! -d "${SDK_DIR}" ]; then
+            echo "::error::Android SDK directory not found on runner."
+            exit 1
+          fi
+          SDKMANAGER="$(command -v sdkmanager || find "${SDK_DIR}/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "${SDKMANAGER}" ]; then
+            yes | "${SDKMANAGER}" --licenses >/dev/null || true
+            if [ ! -d "${SDK_DIR}/platforms/android-37.0" ] || [ ! -d "${SDK_DIR}/build-tools/37.0.0" ]; then
+              echo "Installing Android SDK packages required by app/build.gradle.kts..."
+              "${SDKMANAGER}" "platforms;android-37.0" "build-tools;37.0.0" || {
+                echo "::warning::Direct install of android-37.0 / 37.0.0 returned non-zero; checking available packages."
+                "${SDKMANAGER}" --list | grep -E "platforms;android-37|build-tools;37" || true
+              }
+            else
+              echo "Android SDK android-37.0 and build-tools 37.0.0 already installed."
+            fi
+          else
+            echo "::warning::sdkmanager not found; relying on preinstalled SDK components."
+          fi
+
+      - name: Ensure gradlew is executable and wrapper files exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in gradlew gradlew.bat gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Missing required Gradle wrapper file: $f"
+              exit 1
+            fi
+          done
+          chmod +x gradlew
+          echo "Gradle wrapper verified:"
+          cat gradle/wrapper/gradle-wrapper.properties
+
+      - name: Prepare ephemeral debug keystore (if not present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # app/build.gradle.kts configures debugConfig to use ${rootDir}/debug.keystore,
+          # which is intentionally gitignored. Generate a standard debug keystore for CI only.
+          if [ ! -f debug.keystore ]; then
+            echo "Generating ephemeral CI debug keystore at ./debug.keystore"
+            keytool -genkeypair \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          else
+            echo "Using existing debug.keystore."
+          fi
+
+      - name: Build DIMENZA 3D Debug APK
+        id: gradle_build
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew assembleDebug --stacktrace --console=plain 2>&1 | tee gradle-build.log
+
+      - name: Report failing Gradle task details
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "## DIMENZA 3D APK Build Failed"
+            echo ""
+            echo "Check the uploaded \`DIMENZA-3D-Build-Logs\` artifact for the full Gradle output."
+            if [ -f gradle-build.log ]; then
+              echo ""
+              echo "### Failing tasks & error excerpt"
+              echo '```text'
+              grep -nE "FAILED|FAILURE:|What went wrong:|Execution failed for task|e: file://|Exception" gradle-build.log | tail -n 60 || tail -n 40 gradle-build.log
+              echo '```'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload Gradle build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DIMENZA-3D-Build-Logs
+          path: gradle-build.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Verify APK output and collect build metadata
+        id: package_info
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "${APK_OUTPUT_PATH}" ] || [ ! -s "${APK_OUTPUT_PATH}" ]; then
+            echo "::error::Expected APK not found or empty at ${APK_OUTPUT_PATH}"
+            exit 1
+          fi
+
+          VERSION_NAME="1.0"
+          VERSION_CODE="1"
+          if [ -f "${METADATA_OUTPUT_PATH}" ]; then
+            VERSION_NAME="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["elements"][0]["versionName"])' "${METADATA_OUTPUT_PATH}")"
+            VERSION_CODE="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["elements"][0]["versionCode"])' "${METADATA_OUTPUT_PATH}")"
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            APK_FILENAME="DIMENZA-3D-${GITHUB_REF_NAME}.apk"
+          else
+            APK_FILENAME="DIMENZA-3D-v${VERSION_NAME}-debug.apk"
+          fi
+
+          APK_SIZE_BYTES="$(stat -c%s "${APK_OUTPUT_PATH}")"
+          APK_SIZE_HUMAN="$(du -h "${APK_OUTPUT_PATH}" | cut -f1)"
+          APK_SHA256="$(sha256sum "${APK_OUTPUT_PATH}" | awk '{print $1}')"
+          BUILD_TIME_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          rm -rf dist
+          mkdir -p dist
+          cp "${APK_OUTPUT_PATH}" "dist/${APK_FILENAME}"
+          if [ -f "${METADATA_OUTPUT_PATH}" ]; then
+            cp "${METADATA_OUTPUT_PATH}" "dist/output-metadata.json"
+          fi
+
+          cat > dist/build-info.txt <<EOF
+          App Name: ${APP_NAME}
+          Company: ${COMPANY_NAME}
+          Application ID: ${APPLICATION_ID}
+          Build Type: DEBUG (not a signed production release)
+          APK Filename: ${APK_FILENAME}
+          Version Name: ${VERSION_NAME}
+          Version Code: ${VERSION_CODE}
+          APK Size (bytes): ${APK_SIZE_BYTES}
+          APK Size (human): ${APK_SIZE_HUMAN}
+          SHA-256: ${APK_SHA256}
+          Git Ref: ${GITHUB_REF}
+          Git SHA: ${GITHUB_SHA}
+          Built At (UTC): ${BUILD_TIME_UTC}
+          EOF
+
+          echo "apk_filename=${APK_FILENAME}" >> "${GITHUB_OUTPUT}"
+          echo "version_name=${VERSION_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "version_code=${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "## DIMENZA 3D Debug APK Build Succeeded"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| App | ${APP_NAME} (${COMPANY_NAME}) |"
+            echo "| Build Type | DEBUG (unsigned/debug-keyed, not a signed production release) |"
+            echo "| APK File | \`${APK_FILENAME}\` |"
+            echo "| Version | \`${VERSION_NAME}\` (code \`${VERSION_CODE}\`) |"
+            echo "| Size | ${APK_SIZE_HUMAN} (${APK_SIZE_BYTES} bytes) |"
+            echo "| SHA-256 | \`${APK_SHA256}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          cat dist/build-info.txt
+
+      - name: Upload DIMENZA 3D APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: release-assets
+
+      - name: Verify release APK asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="release-assets/${{ needs.build.outputs.apk_filename }}"
+          if [ ! -f "${APK_PATH}" ] || [ ! -s "${APK_PATH}" ]; then
+            echo "::error::Release APK asset missing or empty at ${APK_PATH}"
+            exit 1
+          fi
+          ls -lh release-assets/
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          APK_FILENAME: ${{ needs.build.outputs.apk_filename }}
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+          VERSION_CODE: ${{ needs.build.outputs.version_code }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          RELEASE_NOTES="$(cat <<EOF
+          **DIMENZA 3D** (${TAG}) by **NEXORA Labs**
+
+          Automated Android APK build for version \`${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`).
+
+          > **Important:** This asset (\`${APK_FILENAME}\`) is a **debug APK build** signed with an ephemeral Android debug keystore. It is **not** a signed production Play Store release. To configure signed release builds, add \`KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, and \`KEY_PASSWORD\` to GitHub repository Secrets.
+          EOF
+          )"
+
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; updating assets."
+            gh release upload "${TAG}" \
+              "release-assets/${APK_FILENAME}" \
+              "release-assets/build-info.txt" \
+              --repo "${REPO}" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "release-assets/${APK_FILENAME}" \
+              "release-assets/build-info.txt" \
+              --repo "${REPO}" \
+              --title "DIMENZA 3D ${TAG}" \
+              --notes "${RELEASE_NOTES}"
+          fi

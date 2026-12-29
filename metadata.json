@@ -1,0 +1,6 @@
+{
+  "name": "DIMENZA 3D",
+  "description": "AI-powered offline 3D reconstruction and modeling studio by NEXORA Labs with CameraX capture, depth estimation, MVS photogrammetry, mesh optimization, texture baking, 3D viewport, and GLB/glTF/OBJ export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
