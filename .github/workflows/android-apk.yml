@@ -126,7 +126,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./gradlew assembleDebug --stacktrace --console=plain 2>&1 | tee gradle-build.log
+          ./gradlew --no-daemon assembleDebug --stacktrace --console=plain 2>&1 | tee gradle-build.log
 
       - name: Report failing Gradle task details
         if: failure()
